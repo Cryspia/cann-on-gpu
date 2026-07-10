@@ -547,6 +547,20 @@ template <typename T> __global__ void k_dual_mx(const T *x, int8_t *o, float *s1
     __shared__ float s1,s2; if(t==0){ s1 = amax>0? exp2f(ceilf(log2f(amax/127.f))) : 1.f; s2 = amax>0? (amax/127.f)/s1 : 1.f; s1Out[b]=s1; s2Out[b]=s2; } __syncthreads();
     float inv=1.f/(s1*s2); for(int64_t i=t;i<blk;i+=TB) o[base+i]=clip8((float)x[base+i]*inv);
 }
+// Per-block power-of-2 (MX/E8M0) int8 quant: q=round(x/scale), scale=2^ceil(log2(amax/127)).
+template <typename T> __global__ void k_mx_blk(const T *x, int8_t *o, float *sOut, int64_t nblk, int64_t blk) {
+    int64_t b=blockIdx.x; if(b>=nblk) return; int64_t base=b*blk; int t=threadIdx.x;
+    float a=0; for(int64_t i=t;i<blk;i+=TB) a=fmaxf(a,fabsf((float)x[base+i]));
+    float amax=blk_amax(a);
+    __shared__ float s; if(t==0){ s = amax>0? exp2f(ceilf(log2f(amax/127.f))) : 1.f; sOut[b]=s; } __syncthreads();
+    float inv=1.f/s; for(int64_t i=t;i<blk;i+=TB) o[base+i]=clip8((float)x[base+i]*inv);
+}
+// Secondary-axis MX scale: per column d (last dim), power-of-2 scale over the absmax down the leading axis (rows).
+template <typename T> __global__ void k_col_mx(const T *x, float *s2, int64_t rows, int64_t cols) {
+    int64_t d=(int64_t)blockIdx.x*blockDim.x+threadIdx.x; if(d>=cols) return;
+    float amax=0; for(int64_t r=0;r<rows;r++) amax=fmaxf(amax,fabsf((float)x[r*cols+d]));
+    s2[d] = amax>0? exp2f(ceilf(log2f(amax/127.f))) : 1.f;
+}
 // Flat per-row absmax int8 quant (flatten leading dims to rows of last dim).
 template <typename T> __global__ void k_flat_quant(const T *x, int8_t *o, float *sc, int64_t rows, int64_t D) {
     int64_t r=blockIdx.x; if(r>=rows) return; int64_t base=r*D; int t=threadIdx.x;
@@ -571,7 +585,7 @@ __global__ void k_quant_scatter(int8_t *self, const int64_t *idx, const float *u
 // TransQuantParam: pack fp32 scale (+optional offset) into int64 quant param: low32=float bits of scale.
 __global__ void k_trans_qparam(const float *scale, const float *offset, int64_t *out, int64_t n) {
     int64_t i=(int64_t)blockIdx.x*blockDim.x+threadIdx.x; if(i>=n) return;
-    uint32_t s=__float_as_uint(scale[i]); uint32_t o = offset? (uint32_t)__float2int_rn(offset[i]) : 0u;
+    uint32_t s=__float_as_uint(scale[i]); uint32_t o = offset? __float_as_uint(offset[i]) : 0u;
     out[i]=(int64_t)(((uint64_t)o<<32) | (uint64_t)s);
 }
 #define DT3(KC) switch(dt){case ACL_FLOAT:{using T=float;KC;}break;case ACL_FLOAT16:{using T=__half;KC;}break;default:{using T=__nv_bfloat16;KC;}break;}
@@ -610,9 +624,11 @@ aclnnStatus aclnnDynamicMxQuantWithDualAxisGetWorkspaceSize(const aclTensor *x, 
 }
 aclnnStatus aclnnDynamicMxQuantWithDualAxis(void*,uint64_t,aclOpExecutor*e,aclrtStream s){
     int64_t nbk=e->outerCount, blk=e->reduceCount; auto st=(cudaStream_t)s; aclDataType dt=e->a->dtype;
-    // primary axis: standard per-block MX; secondary axis scale (if provided) mirrors the same block scale
-    float *s2 = e->mean? (float*)e->mean->data : (float*)e->out2->data;
-    DT3(( k_dual_mx<T><<<(unsigned)nbk,TB,0,st>>>((const T*)e->a->data,(int8_t*)e->out->data,(float*)e->out2->data,s2,nbk,blk) ));
+    int64_t cols=e->a->viewDims.back(); int64_t rows=e->a->numel()/cols;
+    // primary axis: per-block (last-dim) MX quant → out + scaleOut (power-of-2 block scale)
+    DT3(( k_mx_blk<T><<<(unsigned)nbk,TB,0,st>>>((const T*)e->a->data,(int8_t*)e->out->data,(float*)e->out2->data,nbk,blk) ));
+    // secondary axis: per-column power-of-2 MX scale (absmax down the leading axis)
+    if(e->mean){ DT3(( k_col_mx<T><<<(unsigned)nb(cols),TB,0,st>>>((const T*)e->a->data,(float*)e->mean->data,rows,cols) )); }
     return fin(e);
 }
 

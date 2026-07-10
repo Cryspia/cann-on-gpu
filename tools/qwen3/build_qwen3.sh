@@ -34,8 +34,10 @@ else
 fi
 
 echo "[build] compiling shim forward harness"
-# Backend-aware: Darwin -> Metal (clang++ + ../../metal), else CUDA (g++ + ../../cuda). Override with BACKEND_DIR.
+# Backend-aware: Darwin -> Metal (clang++ + ../../metal), BACKEND=rocm -> AMD ROCm (g++ + ../../rocm),
+# else CUDA (g++ + ../../cuda). Override with BACKEND_DIR.
 if [ "$(uname -s)" = "Darwin" ]; then BACKEND_DIR="${BACKEND_DIR:-../../metal}"; CXX="${CXX:-clang++}";
+elif [ "${BACKEND:-}" = "rocm" ]; then BACKEND_DIR="${BACKEND_DIR:-../../rocm}"; CXX="${CXX:-g++}";
 else BACKEND_DIR="${BACKEND_DIR:-../../cuda}"; CXX="${CXX:-g++}"; fi
 "$CXX" -std=c++17 -O2 -I"$ACL_INCLUDE" -I../../include run_qwen3.cpp \
     -L"$BACKEND_DIR/lib" -lascendcl -Wl,-rpath,"$(cd "$BACKEND_DIR/lib" && pwd)" -o run_qwen3 || exit 1

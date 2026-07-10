@@ -4,6 +4,8 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 source ../../env.sh 2>/dev/null || true
+# Backend-selectable: default ../../cuda; override with BACKEND_DIR=../../rocm (or ../../metal). Links only -lascendcl.
+BACKEND_DIR="${BACKEND_DIR:-../../cuda}"
 g++ -std=c++17 -O2 -I"$ACL_INCLUDE" -I../../include decode_graph.cpp \
-    -L../../cuda/lib -lascendcl -Wl,-rpath,"$(cd ../../cuda/lib && pwd)" -o decode_graph || exit 1
+    -L"$BACKEND_DIR/lib" -lascendcl -Wl,-rpath,"$(cd "$BACKEND_DIR/lib" && pwd)" -o decode_graph || exit 1
 ./decode_graph "${1:-32}"

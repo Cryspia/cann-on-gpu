@@ -1,6 +1,7 @@
 # Build artifacts and local generated files (not source of truth)
 cuda/lib/
 metal/lib/
+rocm/lib/
 metal/build/
 tests/bin/
 third_party/
@@ -10,6 +11,7 @@ third_party/
 *.metallib
 *.air
 env.sh
+*.log
 __pycache__/
 *.pyc
 

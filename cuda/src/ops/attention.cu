@@ -1003,6 +1003,15 @@ __global__ void k_compress(const float*x,float*o,int64_t Nb,int64_t bs,int64_t D
 __global__ void k_compress_grad(const float*go,float*gi,int64_t Nb,int64_t bs,int64_t D){
     int64_t i=(int64_t)blockIdx.x*blockDim.x+threadIdx.x; if(i>=Nb*bs*D) return; int64_t d=i%D,row=i/D,b=row/bs; gi[i]=go[b*D+d]/bs;
 }
+// per-row (last dim D) absmax/127 int8 quant
+__global__ void k_rowquant_i8(const float*x,int8_t*o,int64_t rows,int64_t D){
+    int64_t r=blockIdx.x; if(r>=rows) return; int t=threadIdx.x; const float*xr=x+r*D;
+    float amax=0; for(int64_t d=t;d<D;d+=blockDim.x) amax=fmaxf(amax,fabsf(xr[d]));
+    for(int o2=16;o2>0;o2>>=1) amax=fmaxf(amax,__shfl_down_sync(0xffffffffu,amax,o2));
+    __shared__ float sh[8]; if((t&31)==0) sh[t>>5]=amax; __syncthreads();
+    __shared__ float sc; if(t==0){ float m=0; for(int w=0;w<(blockDim.x+31)/32;w++)m=fmaxf(m,sh[w]); sc=m>0?m/127.f:1.f; } __syncthreads();
+    float inv=1.f/sc; for(int64_t d=t;d<D;d+=blockDim.x){ int q=__float2int_rn(xr[d]*inv); o[r*D+d]=(int8_t)(q<-127?-127:(q>127?127:q)); }
+}
 } // namespace
 extern "C" {
 // NsaCompress / NsaCompressWithCache: block mean-pool of keys/values
@@ -1067,10 +1076,23 @@ aclnnStatus aclnnDequantRopeQuantKvcacheGetWorkspaceSize(const aclTensor *x, con
 aclnnStatus aclnnDequantRopeQuantKvcache(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnRotaryPositionEmbedding(w,wz,e,s); }
 
 // ---- SwinAttentionScoreQuant → flash; AttentionToFFN/FFNToAttention/AttentionUpdate/WorkerScheduler ----
+// int8-output attention: flash attention in fp32 → per-row (last dim) absmax/127 int8 quant.
 aclnnStatus aclnnSwinAttentionScoreQuantGetWorkspaceSize(const aclTensor *q, const aclTensor *k, const aclTensor *v, const aclTensor *attenMask, double scaleValue, int64_t headNum, bool causal, aclTensor *out, uint64_t *ws, aclOpExecutor **ex){
-    return aclnnFlashAttentionScoreGetWorkspaceSize(q,k,v,attenMask,scaleValue,headNum,causal,out,ws,ex);
+    if(!q||!k||!v||!out||!ex) return ACLNN_ERR_PARAM_NULLPTR;
+    if(out->dtype!=ACL_INT8) return ACLNN_ERR_PARAM_INVALID;
+    auto*e=new aclOpExecutor(); e->op=OP_ATTENTION; e->a=q; e->b=k; e->c=v; e->mask=attenMask; e->out=out;
+    e->alpha=scaleValue; e->m=headNum; e->causal=causal; if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS;
 }
-aclnnStatus aclnnSwinAttentionScoreQuant(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnFlashAttentionScore(w,wz,e,s); }
+aclnnStatus aclnnSwinAttentionScoreQuant(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){
+    auto st=(cudaStream_t)s; int64_t n=e->out->numel(), D=e->out->viewDims.back(), rows=n/D;
+    void*tmp=nullptr; cudaMallocAsync(&tmp,(size_t)n*4,st);
+    aclTensor t=*e->out; t.dtype=ACL_FLOAT; t.data=tmp;                 // fp32 attention output buffer (same shape)
+    uint64_t w2=0; aclOpExecutor*e2=nullptr;
+    aclnnStatus r=aclnnFlashAttentionScoreGetWorkspaceSize(e->a,e->b,e->c,e->mask,e->alpha,e->m,e->causal,&t,&w2,&e2);
+    if(r==ACLNN_SUCCESS){ void*wb=nullptr; if(w2)cudaMalloc(&wb,w2); r=aclnnFlashAttentionScore(wb,w2,e2,s); if(wb)cudaFree(wb); }
+    if(r==ACLNN_SUCCESS) k_rowquant_i8<<<(unsigned)rows,TH2,0,st>>>((const float*)tmp,(int8_t*)e->out->data,rows,D);
+    cudaFreeAsync(tmp,st); delete e; return r==ACLNN_SUCCESS&&cudaGetLastError()==cudaSuccess?ACLNN_SUCCESS:(r!=ACLNN_SUCCESS?r:ACLNN_ERR_RUNTIME_ERROR);
+}
 // AttentionToFFN / FFNToAttention: layout/copy pass-through
 aclnnStatus aclnnAttentionToFFNGetWorkspaceSize(const aclTensor *x, aclTensor *out, uint64_t *ws, aclOpExecutor **ex){
     if(!x||!out||!ex) return ACLNN_ERR_PARAM_NULLPTR; auto*e=new aclOpExecutor(); e->a=x; e->out=out; if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS; }

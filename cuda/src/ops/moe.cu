@@ -330,7 +330,20 @@ namespace _moe3_ext {
 // composes the single-rank combine (identity) with AddRmsNorm. Multi-rank EP needs the HCCL 2-node path.
 
 namespace { inline aclnnStatus done(aclOpExecutor*e){ aclnnStatus st=cudaGetLastError()==cudaSuccess?ACLNN_SUCCESS:ACLNN_ERR_RUNTIME_ERROR; delete e; return st; }
-inline HcclDataType moe_dt(aclDataType d){ return d==ACL_FLOAT?HCCL_DATA_TYPE_FP32:d==ACL_FLOAT16?HCCL_DATA_TYPE_FP16:HCCL_DATA_TYPE_BFP16; } }
+inline HcclDataType moe_dt(aclDataType d){ return d==ACL_FLOAT?HCCL_DATA_TYPE_FP32:d==ACL_FLOAT16?HCCL_DATA_TYPE_FP16:HCCL_DATA_TYPE_BFP16; }
+// MoeInitRoutingQuant: stable group-by-expert (rows sorted by expert id, ties keep source order) + per-row absmax/127
+// int8 quant of the gathered rows. expandedRowIdx[w]=source row, expandedExpertIdx[w]=its expert id.
+__global__ void k_init_routing_quant(const float*x,const int32_t*expert,int8_t*expX,int32_t*rowIdx,int32_t*expIdxOut,int64_t T,int64_t D,int64_t E){
+    if(blockIdx.x!=0||threadIdx.x!=0) return;                       // single thread → deterministic, stable
+    int slot=0;
+    for(int64_t e=0;e<E;e++) for(int64_t t=0;t<T;t++) if((int64_t)expert[t]==e){
+        rowIdx[slot]=(int32_t)t; expIdxOut[slot]=(int32_t)e;
+        const float*xp=x+t*D; float amax=0; for(int64_t d=0;d<D;d++) amax=fmaxf(amax,fabsf(xp[d]));
+        float rs=amax>0?amax/127.f:1.f, inv=1.f/rs; int8_t*op=expX+(int64_t)slot*D;
+        for(int64_t d=0;d<D;d++){ int q=__float2int_rn(xp[d]*inv); op[d]=(int8_t)(q<-127?-127:(q>127?127:q)); }
+        ++slot;
+    }
+} }
 
 extern "C" {
 
@@ -361,15 +374,25 @@ aclnnStatus aclnnMoeUpdateExpertGetWorkspaceSize(const aclTensor *expertIds, acl
     if(!expertIds||!out||!ex) return ACLNN_ERR_PARAM_NULLPTR; auto*e=new aclOpExecutor(); e->a=expertIds; e->out=out; if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS; }
 aclnnStatus aclnnMoeUpdateExpert(void*,uint64_t,aclOpExecutor*e,aclrtStream s){ cudaMemcpyAsync(e->out->data,e->a->data,(size_t)e->a->numel()*dtype_size(e->a->dtype),cudaMemcpyDeviceToDevice,(cudaStream_t)s); return done(e); }
 
-// ---- MoeInitRoutingQuant(+V2): routing scatter (quant of expandedX = recorded limitation, omitted) ----
+// ---- MoeInitRoutingQuant(+V2): group tokens by expert (stable) + per-row int8 quant of gathered rows ----
+// x[T,D] fp32, expertIdx[T] int32 → expandedX[T,D] int8, expandedRowIdx[T] int32, expandedExpertIdx[T] int32.
 aclnnStatus aclnnMoeInitRoutingQuantGetWorkspaceSize(const aclTensor *x, const aclTensor *expertIdx, int64_t numExperts, aclTensor *expandedX, aclTensor *expandedRowIdx, aclTensor *expandedExpertIdx, uint64_t *ws, aclOpExecutor **ex){
-    return aclnnMoeInitRoutingGetWorkspaceSize(x, expertIdx, numExperts, expandedX, expandedRowIdx, expandedExpertIdx, ws, ex);
+    if(!x||!expertIdx||!expandedX||!expandedRowIdx||!expandedExpertIdx||!ex) return ACLNN_ERR_PARAM_NULLPTR;
+    if(x->dtype!=ACL_FLOAT||expertIdx->dtype!=ACL_INT32||expandedX->dtype!=ACL_INT8) return ACLNN_ERR_PARAM_INVALID;
+    if(expandedRowIdx->dtype!=ACL_INT32||expandedExpertIdx->dtype!=ACL_INT32||x->viewDims.size()!=2||numExperts<=0) return ACLNN_ERR_PARAM_INVALID;
+    auto*e=new aclOpExecutor(); e->a=x; e->b=expertIdx; e->out=expandedX; e->out2=expandedRowIdx; e->mask=expandedExpertIdx;
+    e->m=x->viewDims[0]; e->n=x->viewDims[1]; e->reduceCount=numExperts; if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS;
 }
-aclnnStatus aclnnMoeInitRoutingQuant(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnMoeInitRouting(w,wz,e,s); }
+aclnnStatus aclnnMoeInitRoutingQuant(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){
+    auto st=(cudaStream_t)s; int64_t T=e->m,D=e->n,E=e->reduceCount;
+    k_init_routing_quant<<<1,1,0,st>>>((const float*)e->a->data,(const int32_t*)e->b->data,(int8_t*)e->out->data,
+        (int32_t*)e->out2->data,(int32_t*)const_cast<aclTensor*>(e->mask)->data,T,D,E);
+    return done(e);
+}
 aclnnStatus aclnnMoeInitRoutingQuantV2GetWorkspaceSize(const aclTensor *x, const aclTensor *expertIdx, int64_t numExperts, aclTensor *expandedX, aclTensor *expandedRowIdx, aclTensor *expandedExpertIdx, uint64_t *ws, aclOpExecutor **ex){
-    return aclnnMoeInitRoutingGetWorkspaceSize(x, expertIdx, numExperts, expandedX, expandedRowIdx, expandedExpertIdx, ws, ex);
+    return aclnnMoeInitRoutingQuantGetWorkspaceSize(x, expertIdx, numExperts, expandedX, expandedRowIdx, expandedExpertIdx, ws, ex);
 }
-aclnnStatus aclnnMoeInitRoutingQuantV2(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnMoeInitRouting(w,wz,e,s); }
+aclnnStatus aclnnMoeInitRoutingQuantV2(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnMoeInitRoutingQuant(w,wz,e,s); }
 
 // ---- MoeDistributeCombineAddRmsNorm(+V2): real EP combine (HcclAlltoAll over x) → AddRmsNorm(combined+residual)·gamma.
 //      Combine returns expert-processed tokens to their origin ranks (inverse of Dispatch); the residual-add +

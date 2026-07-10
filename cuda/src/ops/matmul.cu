@@ -334,12 +334,13 @@ template <typename T> __global__ void k_scale_i32(const int32_t *c, const __half
 // dequant=(w-off)·scale → Σ_k act·(w-off)·scale = scale·(Σact·w − off·Σact),
 // so accumulate acc=Σact·w_int and sa=Σact.
 // Each thread owns one output column n (coalesced weight-column reads across n); iterates over M rows.
-template <bool W4> __global__ void k_wq_fused(const __half *act, const void *w, const __half *scale, const __half *off,
-                                              __half *out, int64_t M, int64_t K, int64_t N) {
+// AT = activation/output scalar (fp16 or fp32); ST = antiquant scale/offset scalar (fp16 or fp32).
+template <bool W4, typename AT, typename ST> __global__ void k_wq_fused(const AT *act, const void *w, const ST *scale, const ST *off,
+                                              AT *out, int64_t M, int64_t K, int64_t N) {
     int64_t n = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; if (n >= N) return;
     float sc = (float)scale[n], o = off ? (float)off[n] : 0.f;
     for (int64_t m = 0; m < M; ++m) {
-        const __half *ar = act + m * K; float acc = 0, sa = 0;
+        const AT *ar = act + m * K; float acc = 0, sa = 0;
         for (int64_t k = 0; k < K; ++k) {
             float a = (float)ar[k]; sa += a; float wv;
             if (W4) { int64_t idx = k * N + n; uint8_t byte = ((const uint8_t *)w)[idx >> 1];
@@ -347,7 +348,7 @@ template <bool W4> __global__ void k_wq_fused(const __half *act, const void *w, 
             else    { wv = (float)((const int8_t *)w)[k * N + n]; }
             acc += a * wv;
         }
-        out[m * N + n] = (__half)((acc - o * sa) * sc);
+        out[m * N + n] = (AT)((acc - o * sa) * sc);
     }
 }
 
@@ -758,9 +759,10 @@ __global__ void deq_qw8(const int8_t *w, const __half *scale, __half *wf, int64_
 aclnnStatus aclnnWeightQuantBatchMatmulGetWorkspaceSize(const aclTensor *x, const aclTensor *weight,
         const aclTensor *antiquantScale, const aclTensor *antiquantOffset, aclTensor *out, uint64_t *ws, aclOpExecutor **ex) {
     if (!x || !weight || !antiquantScale || !out || !ws || !ex) return ACLNN_ERR_PARAM_NULLPTR;
-    if (x->dtype != ACL_FLOAT16 || out->dtype != ACL_FLOAT16) return ACLNN_ERR_PARAM_INVALID;
+    // Activations/output may be fp16 or fp32 (weight-only quant: antiquant scale/offset match the activation dtype).
+    if ((x->dtype != ACL_FLOAT16 && x->dtype != ACL_FLOAT) || out->dtype != x->dtype) return ACLNN_ERR_PARAM_INVALID;
     if (weight->dtype != ACL_INT8 && weight->dtype != ACL_INT4) return ACLNN_ERR_PARAM_INVALID;
-    if (antiquantScale->dtype != ACL_FLOAT16 || (antiquantOffset && antiquantOffset->dtype != ACL_FLOAT16)) return ACLNN_ERR_PARAM_INVALID;
+    if (antiquantScale->dtype != x->dtype || (antiquantOffset && antiquantOffset->dtype != x->dtype)) return ACLNN_ERR_PARAM_INVALID;
     if (x->viewDims.size() != 2 || weight->viewDims.size() != 2 || out->viewDims.size() != 2) return ACLNN_ERR_PARAM_INVALID;
     const int64_t M = x->viewDims[0], K = x->viewDims[1], N = weight->viewDims[1];
     if (weight->viewDims[0] != K || out->viewDims[0] != M || out->viewDims[1] != N) return ACLNN_ERR_PARAM_INVALID;
@@ -771,7 +773,8 @@ aclnnStatus aclnnWeightQuantBatchMatmulGetWorkspaceSize(const aclTensor *x, cons
     // saves weight bandwidth), flagged by e->keepDim, ws=0.
     // Large M (prefill, compute-bound) → dequantize to fp16 + cuBLASLt tensor-core. Threshold via env WQ_FUSE_M (default 16).
     const char *thEnv = getenv("WQ_FUSE_M"); int64_t th = thEnv ? atoll(thEnv) : 16;
-    if (M <= th) { e->keepDim = true; *ws = 0; }
+    // fp32 activations always take the fused (fp32-accumulating) kernel — the dequant+cuBLASLt path is fp16-only.
+    if (x->dtype == ACL_FLOAT || M <= th) { e->keepDim = true; *ws = 0; }
     else { e->keepDim = false; *ws = (uint64_t)K * N * sizeof(__half) + LT_WS; }
     *ex = e; return ACLNN_SUCCESS;
 }
@@ -779,14 +782,22 @@ aclnnStatus aclnnWeightQuantBatchMatmul(void *ws, uint64_t wsSize, aclOpExecutor
     if (!e) return ACLNN_ERR_PARAM_INVALID;
     auto s = (cudaStream_t)stream;
     const int64_t M = e->m, N = e->n, K = e->k;
-    const __half *scale = (const __half *)e->c->data, *off = e->mask ? (const __half *)e->mask->data : nullptr;
+    const bool i8 = (e->b->dtype == ACL_INT8);
     if (e->keepDim) {   // fused path: read quantized weights directly, no fp16 materialization
         int64_t g = (N + 255) / 256;
-        if (e->b->dtype == ACL_INT8) k_wq_fused<false><<<g, 256, 0, s>>>((const __half *)e->a->data, e->b->data, scale, off, (__half *)e->out->data, M, K, N);
-        else                         k_wq_fused<true><<<g, 256, 0, s>>>((const __half *)e->a->data, e->b->data, scale, off, (__half *)e->out->data, M, K, N);
+        if (e->a->dtype == ACL_FLOAT) { // fp32 activations/scale/offset: accumulate in fp32
+            const float *scale = (const float *)e->c->data, *off = e->mask ? (const float *)e->mask->data : nullptr;
+            if (i8) k_wq_fused<false, float, float><<<g, 256, 0, s>>>((const float *)e->a->data, e->b->data, scale, off, (float *)e->out->data, M, K, N);
+            else    k_wq_fused<true,  float, float><<<g, 256, 0, s>>>((const float *)e->a->data, e->b->data, scale, off, (float *)e->out->data, M, K, N);
+        } else {
+            const __half *scale = (const __half *)e->c->data, *off = e->mask ? (const __half *)e->mask->data : nullptr;
+            if (i8) k_wq_fused<false, __half, __half><<<g, 256, 0, s>>>((const __half *)e->a->data, e->b->data, scale, off, (__half *)e->out->data, M, K, N);
+            else    k_wq_fused<true,  __half, __half><<<g, 256, 0, s>>>((const __half *)e->a->data, e->b->data, scale, off, (__half *)e->out->data, M, K, N);
+        }
         cudaError_t err = cudaGetLastError(); delete e;
         return err == cudaSuccess ? ACLNN_SUCCESS : ACLNN_ERR_RUNTIME_ERROR;
     }
+    const __half *scale = (const __half *)e->c->data, *off = e->mask ? (const __half *)e->mask->data : nullptr;
     __half *wf = (__half *)ws; void *ltWs = wf + K * N; size_t ltSize = wsSize - (size_t)K * N * sizeof(__half);
     dim3 tb(16, 16), g((N + 15) / 16, (K + 15) / 16);
     if (e->b->dtype == ACL_INT8) deq_wq8<<<g, tb, 0, s>>>((const int8_t *)e->b->data, scale, off, wf, K, N);
@@ -1099,6 +1110,17 @@ __global__ void k_bmm_quant(const int8_t*a,const int8_t*bb,const float*scale,flo
     int acc=0; const int8_t*ap=a+((int64_t)b*M+m)*K; const int8_t*bp=bb+(int64_t)b*K*N;
     for(int k=0;k<K;k++) acc+=(int)ap[k]*(int)bp[k*N+n]; o[i]=acc*(scale?scale[n]:1.f);
 }
+// grouped W8A8: x[M,K] int8, weight[E,K,N] int8, scale[E,N] fp32, gb[E] exclusive cumulative row bounds.
+// out[m,n] (+)= (Σ_k x[m,k]·w[g,k,n]) · scale[g,n], where g is the group of row m.
+__global__ void k_grouped_qmm(const int8_t*x,const int8_t*w,const float*sc,const int64_t*gb,int E,int M,int K,int N,float*out,bool add){
+    int64_t i=(int64_t)blockIdx.x*blockDim.x+threadIdx.x; if(i>=(int64_t)M*N) return;
+    int m=(int)(i/N), n=(int)(i%N);
+    int g=0; while(g<E-1 && m>=gb[g]) ++g;                 // first group whose exclusive upper bound covers row m
+    long long acc=0; const int8_t*wg=w+(int64_t)g*K*N;
+    for(int k=0;k<K;k++) acc+=(long long)x[(int64_t)m*K+k]*(long long)wg[(int64_t)k*N+n];
+    float v=(float)acc*(sc? sc[(int64_t)g*N+n] : 1.f);     // sc==nullptr → raw integer accumulation (no dequant)
+    out[i]= add? out[i]+v : v;
+}
 // swiglu + per-row dynamic int8 quant: in[M,2N] → out int8[M,N] + scale[M]
 __global__ void k_swiglu_q(const float*x,int8_t*o,float*sc,int M,int N){
     int m=blockIdx.x; if(m>=M) return; const float*p=x+(int64_t)m*2*N; int t=threadIdx.x;
@@ -1173,16 +1195,18 @@ aclnnStatus aclnnCalculateMatmulWeightSizeV2(void *w,uint64_t wz,aclOpExecutor*e
 aclnnStatus aclnnGroupedMatmulSwigluQuantGetWorkspaceSize(const aclTensor *x, const aclTensor *weight, const aclIntArray *groupList, aclTensor *out, aclTensor *scaleOut, uint64_t *ws, aclOpExecutor **ex){
     if(!x||!weight||!out||!scaleOut||!ex||out->dtype!=ACL_INT8) return ACLNN_ERR_PARAM_INVALID;
     auto*e=new aclOpExecutor(); e->a=x; e->b=weight; e->out=out; e->out2=scaleOut; e->axes=groupList?groupList->v:std::vector<int64_t>{};
-    e->m=out->viewDims[0]; e->n=out->viewDims.back(); if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS;
+    e->m=out->viewDims[0]; e->n=out->viewDims.back(); e->k=x->viewDims.back(); e->reduceCount=weight->viewDims[0]; // E
+    if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS;
 }
 aclnnStatus aclnnGroupedMatmulSwigluQuant(void*,uint64_t,aclOpExecutor*e,aclrtStream s){
-    auto st=(cudaStream_t)s; int M=e->m,N=e->n; // matmul into temp [M,2N] via GroupedMatmul
-    void*tmp=nullptr; cudaMallocAsync(&tmp,(size_t)M*2*N*4,st); aclTensor t; t.viewDims={(int64_t)M,(int64_t)2*N}; t.strides={(int64_t)2*N,1}; t.dtype=ACL_FLOAT; t.data=tmp;
-    aclIntArray*gl=e->axes.empty()?nullptr:aclCreateIntArray(e->axes.data(),e->axes.size());
-    uint64_t w2=0; aclOpExecutor*e2=nullptr; aclnnStatus stt=aclnnGroupedMatmulGetWorkspaceSize(e->a,e->b,gl,&t,&w2,&e2);
-    if(stt==ACLNN_SUCCESS){ void*wb=nullptr; if(w2)cudaMalloc(&wb,w2); stt=aclnnGroupedMatmul(wb,w2,e2,s); if(wb)cudaFree(wb); }
-    if(stt==ACLNN_SUCCESS) k_swiglu_q<<<(unsigned)M,TH,0,st>>>((const float*)tmp,(int8_t*)e->out->data,(float*)e->out2->data,M,N);
-    cudaFreeAsync(tmp,st); if(gl)aclDestroyIntArray(gl); delete e; return stt==ACLNN_SUCCESS&&cudaGetLastError()==cudaSuccess?ACLNN_SUCCESS:(stt!=ACLNN_SUCCESS?stt:ACLNN_ERR_RUNTIME_ERROR);
+    auto st=(cudaStream_t)s; int M=(int)e->m,N=(int)e->n,K=(int)e->k,E=(int)e->reduceCount,N2=2*N;
+    // grouped int8 matmul into temp [M,2N] (raw integer accumulation, no per-column scale) → swiglu → per-row int8 quant
+    void*tmp=nullptr; cudaMallocAsync(&tmp,(size_t)M*N2*4,st);
+    std::vector<int64_t> gb=e->axes.empty()?std::vector<int64_t>{(int64_t)M}:e->axes; if((int)gb.size()<E) gb.resize(E,(int64_t)M);
+    int64_t*dgb=nullptr; cudaMallocAsync(&dgb,(size_t)E*8,st); cudaMemcpyAsync(dgb,gb.data(),(size_t)E*8,cudaMemcpyHostToDevice,st);
+    k_grouped_qmm<<<nb((int64_t)M*N2),TH,0,st>>>((const int8_t*)e->a->data,(const int8_t*)e->b->data,nullptr,dgb,E,M,K,N2,(float*)tmp,false);
+    k_swiglu_q<<<(unsigned)M,TH,0,st>>>((const float*)tmp,(int8_t*)e->out->data,(float*)e->out2->data,M,N);
+    cudaFreeAsync(dgb,st); cudaFreeAsync(tmp,st); return done(e);
 }
 aclnnStatus aclnnGroupedMatmulSwigluQuantV2GetWorkspaceSize(const aclTensor *x, const aclTensor *weight, const aclIntArray *groupList, aclTensor *out, aclTensor *scaleOut, uint64_t *ws, aclOpExecutor **ex){ return aclnnGroupedMatmulSwigluQuantGetWorkspaceSize(x,weight,groupList,out,scaleOut,ws,ex); }
 aclnnStatus aclnnGroupedMatmulSwigluQuantV2(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnGroupedMatmulSwigluQuant(w,wz,e,s); }
@@ -1192,14 +1216,30 @@ aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(const aclTen
 aclnnStatus aclnnGroupedMatmulSwigluQuantWeightNzV2(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnGroupedMatmulSwigluQuant(w,wz,e,s); }
 
 // ---- QuantGroupedMatmulDequant(+WeightNZ) → per-group quant matmul; InplaceAdd → += ----
+// x[M,K] int8, weight[E,K,N] int8, scale[E,N] fp32, groupList = exclusive cumulative row bounds → out[M,N] fp32.
 aclnnStatus aclnnQuantGroupedMatmulDequantGetWorkspaceSize(const aclTensor *x, const aclTensor *weight, const aclTensor *scale, const aclIntArray *groupList, aclTensor *out, uint64_t *ws, aclOpExecutor **ex){
-    (void)groupList; return aclnnQuantMatmulGetWorkspaceSize(x,weight,scale,out,ws,ex);
+    if(!x||!weight||!scale||!out||!ex) return ACLNN_ERR_PARAM_NULLPTR;
+    if(x->dtype!=ACL_INT8||weight->dtype!=ACL_INT8||out->dtype!=ACL_FLOAT) return ACLNN_ERR_PARAM_INVALID;
+    if(x->viewDims.size()!=2||weight->viewDims.size()!=3) return ACLNN_ERR_PARAM_INVALID;
+    auto*e=new aclOpExecutor(); e->op=OP_MATMUL; e->a=x; e->b=weight; e->c=scale; e->out=out;
+    e->m=out->viewDims[0]; e->n=out->viewDims.back(); e->k=x->viewDims.back(); e->reduceCount=weight->viewDims[0]; // E
+    if(groupList) e->axes=groupList->v;
+    if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS;
 }
-aclnnStatus aclnnQuantGroupedMatmulDequant(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnQuantMatmul(w,wz,e,s); }
+aclnnStatus aclnnQuantGroupedMatmulDequant(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){
+    auto st=(cudaStream_t)s; int M=(int)e->m,N=(int)e->n,K=(int)e->k,E=(int)e->reduceCount;
+    std::vector<int64_t> gb = e->axes.empty()? std::vector<int64_t>{(int64_t)M} : e->axes;  // no groupList → single group
+    if((int)gb.size()<E) gb.resize(E,(int64_t)M);
+    int64_t*dgb=nullptr; cudaMallocAsync(&dgb,(size_t)E*sizeof(int64_t),st);
+    cudaMemcpyAsync(dgb,gb.data(),(size_t)E*sizeof(int64_t),cudaMemcpyHostToDevice,st);
+    k_grouped_qmm<<<nb((int64_t)M*N),TH,0,st>>>((const int8_t*)e->a->data,(const int8_t*)e->b->data,(const float*)e->c->data,dgb,E,M,K,N,(float*)e->out->data,false);
+    cudaFreeAsync(dgb,st);
+    return done(e);
+}
 aclnnStatus aclnnQuantGroupedMatmulDequantWeightNZGetWorkspaceSize(const aclTensor *x, const aclTensor *weight, const aclTensor *scale, const aclIntArray *groupList, aclTensor *out, uint64_t *ws, aclOpExecutor **ex){
-    (void)groupList; return aclnnQuantMatmulGetWorkspaceSize(x,weight,scale,out,ws,ex);
+    return aclnnQuantGroupedMatmulDequantGetWorkspaceSize(x,weight,scale,groupList,out,ws,ex);
 }
-aclnnStatus aclnnQuantGroupedMatmulDequantWeightNZ(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnQuantMatmul(w,wz,e,s); }
+aclnnStatus aclnnQuantGroupedMatmulDequantWeightNZ(void *w,uint64_t wz,aclOpExecutor*e,aclrtStream s){ return aclnnQuantGroupedMatmulDequant(w,wz,e,s); }
 
 } // extern "C"
 } // namespace _matmul3_ext
@@ -1400,16 +1440,17 @@ FR_FWD(aclnnGroupedMatmulFinalizeRoutingWeightNzV2)
 
 // QuantGroupedMatmulInplaceAdd: out += dequant(grouped quant matmul)
 aclnnStatus aclnnQuantGroupedMatmulInplaceAddGetWorkspaceSize(const aclTensor *x, const aclTensor *weight, const aclTensor *scale, const aclIntArray *groupList, aclTensor *out, uint64_t *ws, aclOpExecutor **ex){
-    (void)groupList; if(!x||!weight||!out||!ex) return ACLNN_ERR_PARAM_NULLPTR;
-    auto*e=new aclOpExecutor(); e->a=x; e->b=weight; e->c=scale; e->out=out; if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS;
+    if(!x||!weight||!out||!ex) return ACLNN_ERR_PARAM_NULLPTR;
+    auto*e=new aclOpExecutor(); e->a=x; e->b=weight; e->c=scale; e->out=out; if(groupList) e->axes=groupList->v; if(ws)*ws=0; *ex=e; return ACLNN_SUCCESS;
 }
 aclnnStatus aclnnQuantGroupedMatmulInplaceAdd(void*,uint64_t,aclOpExecutor*e,aclrtStream s){
     auto st=(cudaStream_t)s; size_t bytes=(size_t)e->out->numel()*dtype_size(e->out->dtype); void*tmp=nullptr; cudaMallocAsync(&tmp,bytes,st);
     aclTensor t=*e->out; t.data=tmp; uint64_t w2=0; aclOpExecutor*e2=nullptr;
-    aclnnStatus r=aclnnQuantMatmulGetWorkspaceSize(e->a,e->b,e->c,&t,&w2,&e2);
-    if(r==ACLNN_SUCCESS){ void*wb=nullptr; if(w2)cudaMalloc(&wb,w2); r=aclnnQuantMatmul(wb,w2,e2,s); if(wb)cudaFree(wb); }
+    aclIntArray*gl=e->axes.empty()?nullptr:aclCreateIntArray(e->axes.data(),e->axes.size());
+    aclnnStatus r=aclnnQuantGroupedMatmulDequantGetWorkspaceSize(e->a,e->b,e->c,gl,&t,&w2,&e2);
+    if(r==ACLNN_SUCCESS){ void*wb=nullptr; if(w2)cudaMalloc(&wb,w2); r=aclnnQuantGroupedMatmulDequant(wb,w2,e2,s); if(wb)cudaFree(wb); }
     if(r==ACLNN_SUCCESS && e->out->dtype==ACL_FLOAT){ int64_t n=e->out->numel(); k_add<<<nb(n),TH,0,st>>>((const float*)tmp,(float*)e->out->data,n); }
-    cudaFreeAsync(tmp,st); delete e; return r==ACLNN_SUCCESS&&cudaGetLastError()==cudaSuccess?ACLNN_SUCCESS:(r!=ACLNN_SUCCESS?r:ACLNN_ERR_RUNTIME_ERROR);
+    cudaFreeAsync(tmp,st); if(gl)aclDestroyIntArray(gl); delete e; return r==ACLNN_SUCCESS&&cudaGetLastError()==cudaSuccess?ACLNN_SUCCESS:(r!=ACLNN_SUCCESS?r:ACLNN_ERR_RUNTIME_ERROR);
 }
 
 } // extern "C"

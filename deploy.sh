@@ -57,10 +57,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---- Host OS / GPU backend selection -------------------------------------------
-# Two GPU backends, auto-selected by host OS (override with BACKEND=cuda|metal):
+# Three GPU backends, auto-selected by host OS (override with BACKEND=cuda|metal|rocm):
 #   Linux  -> cuda  (AscendCL->CUDA;  needs NVIDIA driver + CUDA 13 + cuDNN/NCCL/CUTLASS)
 #   Darwin -> metal (AscendCL->Metal; needs full Xcode + the downloadable Metal Toolchain — NO global xcode-select change)
-# The miniforge env, the ACL/aclnn/HCCL header contract, and the no-PATH-pollution design are shared by both paths.
+#   (Linux) rocm    (AscendCL->ROCm/HIP; needs a ROCm install with hipBLASLt/MIOpen/rocSOLVER/hipFFT/RCCL) — OPT-IN via BACKEND=rocm.
+# rocm is opt-in rather than auto-selected: a Linux box may have both an NVIDIA card (cuda) and an AMD GPU (rocm),
+# so we keep the historical Linux default = cuda and let the user pick rocm explicitly.
+# The miniforge env, the ACL/aclnn/HCCL header contract, and the no-PATH-pollution design are shared by all paths.
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS" in
@@ -84,6 +87,9 @@ PY_VER="${PY_VER:-3.12}"
 CUDA_HOME="${CUDA_HOME:-}"
 GPU_ARCH="${GPU_ARCH:-}"
 CUDA_MAJOR="${CUDA_MAJOR:-}"
+
+# ROCm backend: root of the ROCm install (hipcc, hipBLASLt, MIOpen, ...); GPU_ARCH becomes the gfx target (e.g. gfx1151).
+ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
 
 # CUTLASS: headers only, git-cloned into the project (more controllable than pip, version-pinnable)
 CUTLASS_REPO="https://github.com/NVIDIA/cutlass.git"
@@ -342,11 +348,15 @@ install_build_tools() {
     #             wheel has no nvidia-* deps, so it never perturbs the backend's GPU libraries. On
     #             Metal/macOS the default wheel is already CPU/MPS with no nvidia deps.
     log "pip: install torch (CPU-only PyTorch reference oracle for torch_golden.sh)"
-    if [ "$BACKEND" = "cuda" ]; then
-        pip install --no-input --index-url https://download.pytorch.org/whl/cpu torch \
+    if [ "$BACKEND" = "metal" ]; then
+        # macOS: the default wheel is already CPU/MPS with no nvidia-* deps.
+        pip install --no-input torch \
             || warn "PyTorch oracle failed to install (torch_golden.sh will skip; other verification unaffected)"
     else
-        pip install --no-input torch \
+        # cuda & rocm (Linux): force the CPU wheel. A CUDA/ROCm torch wheel would pin its own
+        # nvidia-*/rocm-* runtime libs and could perturb the backend's GPU libraries; the oracle
+        # only does CPU float64 math, so the CPU wheel is both sufficient and non-perturbing.
+        pip install --no-input --index-url https://download.pytorch.org/whl/cpu torch \
             || warn "PyTorch oracle failed to install (torch_golden.sh will skip; other verification unaffected)"
     fi
 }
@@ -1001,6 +1011,166 @@ do_uninstall() {
 }
 
 # ----------------------------------------------------------------------------
+# Step 3 (ROCm): Validate the AMD ROCm/HIP toolchain; determine ROCM_PATH / GPU_ARCH (gfx target)
+#   The ROCm backend links hipBLASLt/hipBLAS/rocBLAS/MIOpen/hipSOLVER/rocSOLVER/hipFFT (libascendcl)
+#   and RCCL (libhccl) — all shipped by the system ROCm install under $ROCM_PATH. No pip GPU libs.
+# ----------------------------------------------------------------------------
+# Derive the gfx compute target from rocminfo (e.g. gfx1151 for Strix Halo). Honors a preset GPU_ARCH.
+detect_gpu_arch_rocm() {
+    [ -n "$GPU_ARCH" ] && { echo "$GPU_ARCH"; return; }
+    # Capture rocminfo once and parse in pure bash: piping its (large) output into `head`/`grep -m1`
+    # closes the pipe early and SIGPIPEs rocminfo, which `set -o pipefail` would turn into a fatal error.
+    local info; info="$("${ROCM_PATH}/bin/rocminfo" 2>/dev/null || true)"
+    [[ "$info" =~ gfx[0-9a-f]+ ]] && echo "${BASH_REMATCH[0]}"
+}
+
+check_rocm() {
+    step "Step 3/8: Validate AMD ROCm/HIP toolchain"
+
+    # 3a) ROCm root + hipcc
+    [ -d "$ROCM_PATH" ] || die "ROCm not found at ROCM_PATH=${ROCM_PATH}. Install ROCm or set ROCM_PATH=..."
+    [ -x "${ROCM_PATH}/bin/hipcc" ] || die "hipcc not found at ${ROCM_PATH}/bin/hipcc — is this a full ROCm install?"
+    local hip_ver; hip_ver="$("${ROCM_PATH}/bin/hipcc" --version 2>/dev/null | sed -n 's/^HIP version: *//p' | head -1)"
+    log "ROCM_PATH = ${ROCM_PATH}    hipcc HIP version = ${hip_ver:-unknown}"
+
+    # 3b) GPU / driver (rocminfo enumerates the agents). Capture once + parse in bash to avoid SIGPIPE (see detect_gpu_arch_rocm).
+    if [ -x "${ROCM_PATH}/bin/rocminfo" ]; then
+        local info line gpu=""
+        info="$("${ROCM_PATH}/bin/rocminfo" 2>/dev/null || true)"
+        while IFS= read -r line; do
+            case "$line" in *Marketing\ Name:*)
+                gpu="${line#*Marketing Name:}"; gpu="${gpu#"${gpu%%[![:space:]]*}"}"; break;;
+            esac
+        done <<< "$info"
+        log "GPU: ${gpu:-unknown}"
+    else
+        warn "rocminfo not found under ${ROCM_PATH}/bin — cannot enumerate the GPU (continuing)"
+    fi
+
+    # 3c) GPU architecture (gfx target passed to hipcc --offload-arch)
+    GPU_ARCH="$(detect_gpu_arch_rocm)"
+    [ -n "$GPU_ARCH" ] || { warn "Cannot derive gfx arch from rocminfo, falling back to gfx1151 (Strix Halo)"; GPU_ARCH="gfx1151"; }
+    log "GPU_ARCH = ${GPU_ARCH} (passed to hipcc --offload-arch)"
+
+    # 3d) Required ROCm libraries (the backend links these; warn early if a component is missing)
+    local lib missing=""
+    for lib in hipblaslt hipblas rocblas MIOpen hipsolver rocsolver hipfft rccl; do
+        ls "${ROCM_PATH}"/lib/lib"${lib}".so* >/dev/null 2>&1 || missing="${missing} ${lib}"
+    done
+    [ -z "$missing" ] && log "  ROCm libs present: hipBLASLt/hipBLAS/rocBLAS/MIOpen/hipSOLVER/rocSOLVER/hipFFT/RCCL" \
+        || warn "  Missing ROCm libs:${missing} (install the matching rocm-* packages; build will fail to link without them)"
+}
+
+# ROCm variant of env.sh: exports ROCM_PATH / GPU_ARCH (gfx) and the shared ACL header contract.
+# No cuDNN/NCCL/CUTLASS — those are NVIDIA-only; the ROCm libs come from $ROCM_PATH/lib.
+write_env_sh_rocm() {
+    step "Step 7/8: Generate env.sh (ROCm backend)"
+    load_conda; conda activate "$ENV_NAME"
+    local acl_inc=""; [ -f "$(acl_target)/include/acl/acl.h" ] && acl_inc="$(acl_target)/include"
+
+    cat > "$ENV_SH" <<EOF
+#!/usr/bin/env bash
+# Auto-generated by deploy.sh (BACKEND=rocm) — source for all build/runtime paths on Linux/ROCm.
+# Usage:
+#   source ${MINIFORGE_DIR}/etc/profile.d/conda.sh && conda activate ${ENV_NAME}
+#   source ${ENV_SH}
+#   make -C rocm             # -> rocm/lib/libascendcl.so + libhccl.so
+#   make -C tests BACKEND=../rocm run
+
+export CANN_GPU_ENV="${ENV_NAME}"
+export CANN_GPU_BACKEND="rocm"
+
+# ---- AMD ROCm/HIP toolchain ----
+export ROCM_PATH="${ROCM_PATH}"
+export GPU_ARCH="${GPU_ARCH}"          # hipcc --offload-arch=\${GPU_ARCH}  (gfx target)
+export PATH="\${ROCM_PATH}/bin:\${PATH}"
+export LD_LIBRARY_PATH="\${ROCM_PATH}/lib:\${LD_LIBRARY_PATH:-}"
+
+# ---- ACL/aclnn/HCCL headers (path-A API contract; compile-time -I only; identical to the CUDA/Metal backends) ----
+# hccl/ lives under ACL_INCLUDE; use #include <hccl/hccl_types.h>
+export ACL_INCLUDE="${acl_inc}"
+
+# Minimal compile command example for a single .hip/.cu file:
+# hipcc -std=c++17 --offload-arch=\${GPU_ARCH} -O3 -fPIC -fgpu-rdc \\
+#   -I"\${ACL_INCLUDE}" -I"\${ROCM_PATH}/include" \\
+#   -L"\${ROCM_PATH}/lib" -lhipblaslt -lhipblas -lrocblas -lMIOpen -lhipsolver -lrocsolver -lhipfft  your_op.cu -o your_op
+EOF
+    chmod +x "$ENV_SH"
+    log "Generated: $ENV_SH"
+    log "  BACKEND=rocm  ROCM_PATH=${ROCM_PATH}  GPU_ARCH=${GPU_ARCH}"
+    log "  ACL_INCLUDE=${acl_inc:-<not installed>} (hccl/ is under it)"
+}
+
+# ROCm smoke test: hipcc-compile + run a HIP vector-add on the GPU, then verify hipBLASLt links/loads.
+smoke_test_rocm() {
+    step "Step 8/8: Smoke tests (ROCm)"
+    load_conda; conda activate "$ENV_NAME"
+    [ -f "$ENV_SH" ] || die "$ENV_SH not found; run deploy first"
+    # shellcheck disable=SC1090
+    source "$ENV_SH"
+
+    local hipcc="${ROCM_PATH}/bin/hipcc"
+    [ -x "$hipcc" ] || die "hipcc not available: $hipcc"
+    local work; work="$(mktemp -d)"
+
+    # 8a) Compile and run a HIP vector-add kernel on the GPU — validates the whole HIP toolchain
+    log "Test 1: hipcc compile + GPU vector-add kernel (--offload-arch=${GPU_ARCH})"
+    cat > "$work/vadd.cu" <<'EOF'
+#include <hip/hip_runtime.h>
+#include <cstdio>
+__global__ void vadd(const float* a, const float* b, float* c, int n){
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) c[i] = a[i] + b[i];
+}
+int main(){
+    const int N = 1024; size_t sz = N*sizeof(float);
+    float *ha=(float*)malloc(sz),*hb=(float*)malloc(sz),*hc=(float*)malloc(sz);
+    for(int i=0;i<N;i++){ ha[i]=i; hb[i]=2*i; }
+    float *da,*db,*dc; hipMalloc(&da,sz); hipMalloc(&db,sz); hipMalloc(&dc,sz);
+    hipMemcpy(da,ha,sz,hipMemcpyHostToDevice);
+    hipMemcpy(db,hb,sz,hipMemcpyHostToDevice);
+    vadd<<<(N+255)/256,256>>>(da,db,dc,N);
+    hipError_t e=hipDeviceSynchronize();
+    if(e!=hipSuccess){ printf("HIP ERROR: %s\n", hipGetErrorString(e)); return 2; }
+    hipMemcpy(hc,dc,sz,hipMemcpyDeviceToHost);
+    for(int i=0;i<N;i++){ if(hc[i]!=3.0f*i){ printf("MISMATCH at %d\n",i); return 3; } }
+    printf("VADD OK\n"); return 0;
+}
+EOF
+    if "$hipcc" -std=c++17 --offload-arch="${GPU_ARCH}" "$work/vadd.cu" -o "$work/vadd" >"$work/vadd.build.log" 2>&1 \
+        && "$work/vadd" | grep -q "VADD OK"; then
+        log "  HIP toolchain OK: compile + kernel execute + result check all passed"
+    else
+        warn "  HIP vector-add test did not pass (see $work/vadd.build.log)"
+        tail -10 "$work/vadd.build.log" | sed 's/^/      /'
+    fi
+
+    # 8b) hipBLASLt: compile + link + run (create/destroy a handle to verify the library is usable)
+    if [ -f "${ROCM_PATH}/include/hipblaslt/hipblaslt.h" ]; then
+        log "Test 2: hipBLASLt link + run (hipblasLtCreate)"
+        cat > "$work/lt_chk.cu" <<'EOF'
+#include <hipblaslt/hipblaslt.h>
+#include <cstdio>
+int main(){
+    hipblasLtHandle_t h;
+    if(hipblasLtCreate(&h)!=HIPBLAS_STATUS_SUCCESS){ printf("hipblasLtCreate FAILED\n"); return 1; }
+    printf("HIPBLASLT OK\n"); hipblasLtDestroy(h); return 0;
+}
+EOF
+        if "$hipcc" -std=c++17 --offload-arch="${GPU_ARCH}" -I"${ROCM_PATH}/include" \
+                -L"${ROCM_PATH}/lib" -lhipblaslt "$work/lt_chk.cu" -o "$work/lt_chk" >"$work/lt.build.log" 2>&1 \
+            && "$work/lt_chk" | grep -q "HIPBLASLT OK"; then
+            log "  hipBLASLt: compile / link / run OK"
+        else
+            warn "  hipBLASLt check did not pass (see $work/lt.build.log)"
+            tail -10 "$work/lt.build.log" | sed 's/^/      /'
+        fi
+    fi
+
+    log "ROCm smoke tests done. Build the backend with:  make -C rocm  (then: make -C tests BACKEND=../rocm run)"
+}
+
+# ----------------------------------------------------------------------------
 # Main flow
 # ----------------------------------------------------------------------------
 do_deploy() {
@@ -1013,6 +1183,12 @@ do_deploy() {
         install_acl_headers
         write_env_sh_metal
         smoke_test_metal
+    elif [ "$BACKEND" = "rocm" ]; then
+        check_rocm
+        install_build_tools          # cmake/ninja + numpy/pytest/pybind11 + CPU torch (no cuda-python); ROCm libs come from $ROCM_PATH
+        install_acl_headers
+        write_env_sh_rocm
+        smoke_test_rocm
     else
         check_cuda
         install_build_tools
@@ -1030,7 +1206,11 @@ usage() {
 main() {
     case "${1:-deploy}" in
         deploy|"")    do_deploy ;;
-        test)         if [ "$BACKEND" = "metal" ]; then check_metal; smoke_test_metal; else check_cuda; smoke_test; fi ;;
+        test)         case "$BACKEND" in
+                          metal) check_metal; smoke_test_metal ;;
+                          rocm)  check_rocm;  smoke_test_rocm  ;;
+                          *)     check_cuda;  smoke_test        ;;
+                      esac ;;
         uninstall)    do_uninstall ;;
         -h|--help|help) usage ;;
         *) die "Unknown command: $1 (available: deploy | test | uninstall)" ;;

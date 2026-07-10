@@ -1,5 +1,5 @@
 # Client tests: pure g++ (no CUDA headers), links only the backend's libascendcl.so -- simulates Ascend application linking.
-# Backend-agnostic: BACKEND points to a GPU backend lib (default CUDA; future: BACKEND=../rocm); API headers shared from top-level ../include.
+# Backend-agnostic: BACKEND points to a GPU backend lib (default CUDA ../cuda; Metal ../metal; AMD ROCm ../rocm); API headers shared from top-level ../include.
 ACL_INCLUDE ?= $(error run: source env.sh first)
 BACKEND ?= ../cuda
 INC := ../include
@@ -68,12 +68,13 @@ run: $(BINS)
 	./bin/test_seq_parity
 	./bin/test_misc_parity
 	./bin/test_inplace_parity
+	./bin/test_quant_parity
 
-# Parity tests with a few backend-specific ops (quant deqScale/format conventions, single-rank collectives)
-# still being reconciled across backends — built by `make` (in BINS, both platforms) but not in the
-# default `run`; pass fully on Metal. Run explicitly: ./bin/test_quant_parity ./bin/test_dist_parity.
-run-parity-pending: bin/test_quant_parity bin/test_dist_parity
-	./bin/test_quant_parity; ./bin/test_dist_parity
+# Multi-rank collective parity: test_dist_parity exercises the non-degenerate 2-node HCCL/mc2 path,
+# so it is not in the single-process default `run` (needs 2 ranks; single-rank backends stub it).
+# Built by `make` (in BINS, all platforms). Run explicitly on a 2-node setup: ./bin/test_dist_parity.
+run-parity-pending: bin/test_dist_parity
+	./bin/test_dist_parity
 
 clean:
 	rm -rf bin

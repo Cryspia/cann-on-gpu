@@ -71,9 +71,15 @@ export_inputs(){  # $1=op  $2=prefix
 
 OPS=("$@"); [ ${#OPS[@]} -eq 0 ] && OPS=(add mul relu exp silu gelu sigmoid tanh softmax layernorm rmsnorm matmul)
 
-echo "[build] compiling comparison program"
+# Backend-selectable (same convention as torch_golden.sh / torch_check.sh): the comparison harness links
+# only -lascendcl, so pick which backend's libascendcl to test. Default cuda; BACKEND=rocm|metal to switch.
+BACKEND="${BACKEND:-cuda}"; LIB="../$BACKEND/lib"
+[ -e "$LIB/libascendcl.so" ] || [ -e "$LIB/libascendcl.dylib" ] || {
+    echo "[error] no libascendcl in $LIB — build the $BACKEND backend first"; exit 1; }
+
+echo "[build] compiling comparison program (backend=$BACKEND)"
 g++ -std=c++17 -O2 -I"$ACL_INCLUDE" -I../include cannsim_golden_check.cpp \
-    -L../cuda/lib -lascendcl -Wl,-rpath,"$(cd ../cuda/lib && pwd)" -o "$BIN" || exit 1
+    -L"$LIB" -lascendcl -Wl,-rpath,"$(cd "$LIB" && pwd)" -o "$BIN" || exit 1
 
 # ---- Phase 1: generate inputs for each op ----
 declare -A UDIR
