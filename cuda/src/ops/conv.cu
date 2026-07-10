@@ -37,6 +37,20 @@ __global__ void deq_conv(const uint8_t *p, __half *o, int64_t n, int k, bool fp4
 }
 inline cudnnDataType_t cdt(aclDataType t) { return t == ACL_FLOAT16 ? CUDNN_DATA_HALF : t == ACL_BF16 ? CUDNN_DATA_BFLOAT16 : CUDNN_DATA_FLOAT; }
 
+// Pick the cuDNN convolution math mode. fp16/bf16 run on tensor cores (already low precision).
+// For fp32 we force full-precision FMA (CUDNN_FMA_MATH) rather than leaving CUDNN_DEFAULT_MATH:
+// cuDNN's default silently down-converts fp32 to TF32 tensor cores on some GPUs (e.g. Ampere/Ada),
+// giving ~2e-3 relative error that overruns the fp32 conv tolerances (~1e-5), while other GPUs keep
+// full fp32 — an architecture-dependent result we don't want. Opt in to the faster TF32 path with
+// CANN_FAST_TF32=1 (same switch as the matmul path, see matmul.cu fp32_compute).
+inline void set_conv_math(cudnnConvolutionDescriptor_t conv, cudnnDataType_t dt) {
+    if (dt == CUDNN_DATA_HALF || dt == CUDNN_DATA_BFLOAT16)
+        cudnnSetConvolutionMathType(conv, CUDNN_TENSOR_OP_MATH);
+    else
+        cudnnSetConvolutionMathType(conv, getenv("CANN_FAST_TF32") ? CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION
+                                                                   : CUDNN_FMA_MATH);
+}
+
 struct ConvDesc {
     cudnnTensorDescriptor_t x = nullptr, y = nullptr, b = nullptr;
     cudnnFilterDescriptor_t w = nullptr;
@@ -65,7 +79,7 @@ aclnnStatus build_conv(const std::vector<int64_t> &xi, const std::vector<int64_t
                                         CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT))
         return ACLNN_ERR_PARAM_INVALID;
     cudnnSetConvolutionGroupCount(d.conv, groups);
-    if (dt == CUDNN_DATA_HALF || dt == CUDNN_DATA_BFLOAT16) cudnnSetConvolutionMathType(d.conv, CUDNN_TENSOR_OP_MATH);
+    set_conv_math(d.conv, dt);
     if (biasC > 0) {
         cudnnCreateTensorDescriptor(&d.b);
         if (cudnnSetTensor4dDescriptor(d.b, CUDNN_TENSOR_NCHW, dt, 1, biasC, 1, 1)) return ACLNN_ERR_PARAM_INVALID;
@@ -368,7 +382,7 @@ static aclnnStatus build_conv3d(const std::vector<int64_t> &xi, const std::vecto
         cudnnSetConvolutionNdDescriptor(d.conv, 3, pad, str, dil, CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT))
         return ACLNN_ERR_PARAM_INVALID;
     cudnnSetConvolutionGroupCount(d.conv, groups);
-    if (dt == CUDNN_DATA_HALF || dt == CUDNN_DATA_BFLOAT16) cudnnSetConvolutionMathType(d.conv, CUDNN_TENSOR_OP_MATH);
+    set_conv_math(d.conv, dt);
     return ACLNN_SUCCESS;
 }
 aclnnStatus aclnnConvolution3dGetWorkspaceSize(const aclTensor *input, const aclTensor *weight,
