@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 对拍 (differential test): run the SAME backend-agnostic ACL test binaries on the local Metal backend
+# Differential test: run the SAME backend-agnostic ACL test binaries on the local Metal backend
 # and on a peer's CUDA backend, and show their self-verification summaries side by side.
 #
 # The tests embed CPU/torch-style oracles and pass/fail internally, so "both PASS" means both backends

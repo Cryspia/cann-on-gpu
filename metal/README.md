@@ -83,7 +83,7 @@ Hot paths run on the GPU; everything else runs host-side over unified memory (co
 - **Full operator parity with the CUDA backend** — every `aclnn*` operator the CUDA backend exports is implemented here (verified by comparing exported symbols on both shared libraries).
 - **All backend-agnostic test binaries pass** against `libascendcl.dylib` (`make -C ../tests BACKEND=../metal run`), plus per-family parity tests — the same bar the CUDA backend meets.
 - **Real model end-to-end**: Qwen3-0.6B (fp32) forward + greedy decode matches HuggingFace — prefill logits L2 **3.82e-6**, greedy **8/8 identical tokens** (the same figure as the CUDA backend). The hybrid **Qwen3-Next ("Qwen3.5")** forward (GatedDeltaNet linear-attention + gated full-attention + per-layer sparse MoE) also matches HuggingFace — per-stage/per-layer ~1e-6, logits **4.34e-6**, greedy next-token identical (`../tools/qwen35/`).
-- **Correctness** is checked by the repo's backend-agnostic tolerance tests and by **differential testing (对拍) against the CUDA backend** on an NVIDIA GB10 reference host, plus the independent PyTorch oracle (`../tools/torch_golden.sh`, `../tools/torch_check.sh`).
+- **Correctness** is checked by the repo's backend-agnostic tolerance tests and by **differential testing against the CUDA backend** on an NVIDIA reference host, plus the independent PyTorch oracle (`../tools/torch_golden.sh`, `../tools/torch_check.sh`).
 
 ## Boundaries (Out of Scope on a Single Mac)
 

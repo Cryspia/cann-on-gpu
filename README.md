@@ -41,7 +41,7 @@ The three backends share the same contract, the same backend-agnostic tests in `
 **Full operator parity with the CUDA backend** — every `aclnn*` operator the CUDA backend exports is implemented on Metal (verified by comparing exported symbols on both shared libraries).
 
 - **Implementation**: host layer in Objective-C++ driving MPS/MPSGraph/Accelerate; hand-written MSL kernels for the elementwise/softmax/norm/sort families; **unified memory** makes the `aclTensor` device pointer host-addressable, so H2D/D2H is `memcpy` and the long-tail families run host-side without copies. `Hccl*` is a single-rank stub (one Mac = one device).
-- **Validation**: all backend-agnostic test binaries pass (`make -C tests BACKEND=../metal run`), plus per-family parity tests; Qwen3-0.6B (fp32) end-to-end matches HF — prefill logits **3.82e-6**, greedy **8/8 identical tokens** (same as CUDA). Correctness is additionally cross-checked by **differential testing (对拍) against the CUDA backend** and the independent PyTorch oracle.
+- **Validation**: all backend-agnostic test binaries pass (`make -C tests BACKEND=../metal run`), plus per-family parity tests; Qwen3-0.6B (fp32) end-to-end matches HF — prefill logits **3.82e-6**, greedy **8/8 identical tokens** (same as CUDA). Correctness is additionally cross-checked by **differential testing against the CUDA backend** and the independent PyTorch oracle.
 
 ### ROCm backend (AMD) — third shipped backend, tolerance-verified
 
@@ -104,7 +104,7 @@ All paths share the ACL/aclnn/HCCL **headers only** (compile-time contract; no A
 | `metal/` | **Apple Metal backend**: `src/*.{mm,metal}`, `Makefile`, artifacts in `lib/`, backend docs. Implements the same `include/` contract on Apple-silicon GPUs. |
 | `rocm/` | **AMD ROCm/HIP backend**: `src/*.cu` (HIP), `src/hip_compat.h` (compatibility shim), `Makefile`, artifacts in `lib/`, backend docs. Implements the same `include/` contract on AMD GPUs via hipBLASLt/MIOpen/rocSOLVER/hipFFT/RCCL. |
 | `tests/` | Backend-agnostic ACL client tests (tolerance comparisons). `make` (default `BACKEND=../cuda`; `BACKEND=../metal` for Apple; `BACKEND=../rocm` for AMD). |
-| `tools/` | Backend-agnostic client code and orchestration: real model end-to-end (`qwen3/`), hybrid Qwen3-Next/"Qwen3.5" (`qwen35/`), model-graph container demo, decode-loop graph, Ascend golden comparison loop (`cannsim_golden*`), PyTorch differential oracle (`torch_golden.sh` / `torch_check.sh`), cross-backend 对拍 (`cann_metal_diff.sh`), HCCL multi-node scripts, performance benchmark (`bench`). |
+| `tools/` | Backend-agnostic client code and orchestration: real model end-to-end (`qwen3/`), hybrid Qwen3-Next/"Qwen3.5" (`qwen35/`), model-graph container demo, decode-loop graph, Ascend golden comparison loop (`cannsim_golden*`), PyTorch differential oracle (`torch_golden.sh` / `torch_check.sh`), cross-backend differential testing (`cann_metal_diff.sh`, `cann_rocm_diff.sh`), HCCL multi-node scripts, performance benchmark (`bench`). |
 | `third_party/` | External dependencies (CUTLASS headers for the CUDA backend). The optional real-Ascend golden cross-check additionally needs the upstream `cann-api-explorer` — not required for normal use; the default verification is the fast local torch oracle. |
 | `deploy.sh` / `env.sh` | Environment setup and variable export (OS-selected backend). |
 
