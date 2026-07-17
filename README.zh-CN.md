@@ -16,7 +16,7 @@ API 契约与具体芯片解耦:同一份应用二进制,换一个 GPU 后端即
 - **跨架构的 AI Infra 可移植性。** 通过把"算子/通信的 API 契约"(`include/`)与"具体芯片"(`cuda/`、`metal/`、`rocm/`)分层,本项目证明 AI 基础设施可以是**厂商可移植**的:
   同一套契约如今既在 NVIDIA 独显/UMA GPU 上满足,也在 Apple 芯片 GPU 与 AMD RDNA GPU 上满足,并为扩展到更多 GPU(如 Intel SYCL)预留空间。
 - **不止于玩具的推理后端雏形。** 已能端到端加载真实开源模型(Qwen3-0.6B)跑前向并贪心续写,逐 token 复现 HuggingFace 参考输出——在**三个后端中任一个**上。
-  混合架构 **Qwen3-Next("Qwen3.5")**——GatedDeltaNet 线性注意力 / SSM 层、门控全注意力、逐层稀疏 MoE——也已在 **CUDA、Metal、ROCm 三个后端上**端到端跑通并与 HuggingFace logits 一致(`tools/qwen35/`)。
+  混合架构 **Qwen3-Next**——GatedDeltaNet 线性注意力 / SSM 层、门控全注意力、逐层稀疏 MoE——也已在 **CUDA、Metal、ROCm 三个后端上**端到端跑通并与 HuggingFace logits 一致(`tools/qwen35/`,在 tiny 实例上做架构映射验证)。**真实预训练的 Qwen3.5-0.8B**(稠密 GatedDeltaNet + GQA 混合,HF `qwen3_5_text`)同样端到端对齐 HF——逐层 hidden、logits(~2.7e-5)、贪心 token 一致——已在 CUDA 与 ROCm 后端验证(`tools/qwen3_5/`;客户端与后端无关)。
 
 > 定位:**功能 / 容差级验证**与跨架构后端探索,**不**追求与昇腾 bit-exact 的数值保真,也**不**对标昇腾硬件性能。
 
@@ -104,7 +104,7 @@ make -C tests BACKEND=../rocm run    # 用 ROCm 后端跑全部容差对拍
 | `metal/` | **Apple Metal 后端**:`src/*.{mm,metal}`、`Makefile`、产物 `lib/`、后端文档。在 Apple 芯片 GPU 上实现同一套 `include/` 契约。 |
 | `rocm/` | **AMD ROCm/HIP 后端**:`src/*.cu`(HIP)、`src/hip_compat.h`(兼容 shim)、`Makefile`、产物 `lib/`、后端文档。经 hipBLASLt/MIOpen/rocSOLVER/hipFFT/RCCL 在 AMD GPU 上实现同一套 `include/` 契约。 |
 | `tests/` | 后端无关的 ACL 客户端测试(容差对拍)。`make`(默认 `BACKEND=../cuda`;Apple 用 `BACKEND=../metal`;AMD 用 `BACKEND=../rocm`)。 |
-| `tools/` | 后端无关的客户端与编排脚本:真实模型端到端(`qwen3/`)、混合 Qwen3-Next/"Qwen3.5"(`qwen35/`)、模型容器 demo、decode-loop 图、昇腾 golden 对拍闭环(`cannsim_golden*`)、PyTorch 差分 oracle(`torch_golden.sh` / `torch_check.sh`)、跨后端对拍(`cann_metal_diff.sh`)、HCCL 多机脚本、性能基准(`bench`)。 |
+| `tools/` | 后端无关的客户端与编排脚本:真实模型端到端(`qwen3/`)、混合 Qwen3-Next(`qwen35/`)、真实 Qwen3.5-0.8B(`qwen3_5/`)、模型容器 demo、decode-loop 图、昇腾 golden 对拍闭环(`cannsim_golden*`)、PyTorch 差分 oracle(`torch_golden.sh` / `torch_check.sh`)、跨后端对拍(`cann_metal_diff.sh`、`cann_rocm_diff.sh`)、HCCL 多机脚本、性能基准(`bench`)。 |
 | `third_party/` | 外部依赖(CUDA 后端的 CUTLASS 头)。可选的真昇腾 golden 对照另需上游 `cann-api-explorer`——正常使用不需要,默认验证走本地快速 torch oracle。 |
 | `deploy.sh` / `env.sh` | 环境部署与变量导出(按 OS 选后端)。 |
 
